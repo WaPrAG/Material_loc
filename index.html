@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Image &amp; PDF to Excel Extractor</title>
+  <title>Image &amp; PDF to Excel / CSV Extractor</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
@@ -91,7 +91,7 @@
       border-radius: 6px;
       cursor: pointer;
       flex: 1;
-      min-width: 200px
+      min-width: 160px
     }
 
     button:hover:not(:disabled) {
@@ -104,6 +104,14 @@
 
     button.secondary:hover:not(:disabled) {
       background: #1b5e20
+    }
+
+    button.csv {
+      background: #b45309
+    }
+
+    button.csv:hover:not(:disabled) {
+      background: #92400e
     }
 
     button:disabled {
@@ -222,9 +230,9 @@
 
 <body>
   <div class="container">
-    <h1>Image &amp; PDF to Excel Extractor</h1>
-    <p class="subtitle">Extract table data from images and PDFs into an <code>.xlsx</code> file, locally in your
-      browser. No AI APIs, nothing is uploaded.</p>
+    <h1>Image &amp; PDF to Excel / CSV Extractor</h1>
+    <p class="subtitle">Extract table data from images and PDFs into an <code>.xlsx</code> or <code>.csv</code> file, locally in
+      your browser. No AI APIs, nothing is uploaded.</p>
 
     <form id="ocrForm">
       <div class="upload-box" id="drop">
@@ -246,6 +254,7 @@
       <div class="btn-row">
         <button id="submitBtn" type="submit">Extract Rows</button>
         <button id="downloadBtn" type="button" class="secondary" style="display:none">Download Excel (.xlsx)</button>
+        <button id="downloadCsvBtn" type="button" class="csv" style="display:none">Download CSV (.csv)</button>
       </div>
     </form>
 
@@ -273,7 +282,7 @@
 
   <script>
     const $ = id => document.getElementById(id);
-    const fileInput = $("imagesInput"), submitBtn = $("submitBtn"), downloadBtn = $("downloadBtn");
+    const fileInput = $("imagesInput"), submitBtn = $("submitBtn"), downloadBtn = $("downloadBtn"), downloadCsvBtn = $("downloadCsvBtn");
     let rows = [], unparsed = [];
 
     const showError = m => { $("errorBox").textContent = m; $("errorBox").style.display = "block"; $("statusBox").style.display = "none"; };
@@ -642,7 +651,12 @@
       rows = rs;
       const thead = $("previewTable").querySelector("thead"), tbody = $("previewTable").querySelector("tbody");
       thead.innerHTML = tbody.innerHTML = "";
-      if (!rs.length) { $("tableWrap").style.display = $("hint").style.display = "none"; downloadBtn.style.display = "none"; return; }
+      if (!rs.length) {
+        $("tableWrap").style.display = $("hint").style.display = "none";
+        downloadBtn.style.display = "none";
+        downloadCsvBtn.style.display = "none";
+        return;
+      }
       const hs = headersOf(rs), tr0 = document.createElement("tr");
       hs.forEach(h => {
         const th = document.createElement("th"), inp = document.createElement("input");
@@ -664,7 +678,10 @@
         d.firstChild.addEventListener("click", () => { rows.splice(rows.indexOf(r), 1); renderPreview(rows); });
         tr.appendChild(d); tbody.appendChild(tr);
       });
-      $("tableWrap").style.display = "block"; $("hint").style.display = "block"; downloadBtn.style.display = "inline-block";
+      $("tableWrap").style.display = "block";
+      $("hint").style.display = "block";
+      downloadBtn.style.display = "inline-block";
+      downloadCsvBtn.style.display = "inline-block";
     }
     function renameCol(oldN, newN) {
       newN = newN.trim();
@@ -700,6 +717,55 @@
         XLSX.utils.book_append_sheet(wb, w2, "Needs Review");
       }
       XLSX.writeFile(wb, "Extracted_Inventory_Data.xlsx");
+    });
+
+    /* ---------- CSV export (RFC 4180 compliant) ---------- */
+    function escapeCsvCell(value) {
+      const s = String(value ?? "");
+      if (s.includes('"') || s.includes(',') || s.includes('\n') || s.includes('\r')) {
+        return '"' + s.replace(/"/g, '""') + '"';
+      }
+      return s;
+    }
+
+    downloadCsvBtn.addEventListener("click", () => {
+      if (!rows.length) return;
+
+      const hs = headersOf(rows).concat(["Source Image"]);
+      const lines = [];
+
+      // Header row
+      lines.push(hs.map(escapeCsvCell).join(','));
+
+      // Data rows
+      rows.forEach(r => {
+        const vals = hs.map(h => {
+          const v = h === "Source Image" ? r._src : (r[h] ?? "");
+          return escapeCsvCell(v);
+        });
+        lines.push(vals.join(','));
+      });
+
+      // Unparsed / review rows as a second block (if any)
+      if (unparsed.length) {
+        lines.push('');
+        lines.push(escapeCsvCell('--- NEEDS REVIEW / UNRECOGNISED LINES ---'));
+        lines.push(['Source Image', 'Unrecognised Text', 'OCR Confidence %'].map(escapeCsvCell).join(','));
+        unparsed.forEach(u => {
+          lines.push([escapeCsvCell(u.src), escapeCsvCell(u.text), escapeCsvCell(Math.round(u.conf))].join(','));
+        });
+      }
+
+      const csvContent = lines.join('\r\n');
+      const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'Extracted_Inventory_Data.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
     });
   </script>
 </body>
