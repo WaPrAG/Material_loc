@@ -1,382 +1,707 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Image &amp; PDF to Excel Extractor</title>
-<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
-<style>
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#f4f7f9;margin:0;padding:24px;color:#1f2937}
-.container{background:#fff;padding:32px;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.08);max-width:1000px;margin:0 auto}
-h1{color:#1f4e78;font-size:24px;margin:0 0 8px;text-align:center}
-.subtitle{color:#555;font-size:14px;margin:0 0 22px;text-align:center;line-height:1.45}
-.upload-box{border:2px dashed #1f4e78;border-radius:8px;padding:24px 18px;background:#f9fbfd;margin-bottom:14px;text-align:center}
-.upload-box.over{background:#e3eefa}
-input[type=file]{font-size:14px;max-width:100%}
-.opts{display:flex;gap:18px;flex-wrap:wrap;align-items:center;font-size:14px;margin-bottom:16px}
-.opts select{padding:6px 8px;border-radius:6px;border:1px solid #cbd5e1}
-.btn-row{display:flex;gap:12px;flex-wrap:wrap}
-button{background:#1f4e78;color:#fff;border:none;padding:12px 20px;font-size:15px;font-weight:600;border-radius:6px;cursor:pointer;flex:1;min-width:200px}
-button:hover:not(:disabled){background:#163856}
-button.secondary{background:#2e7d32}button.secondary:hover:not(:disabled){background:#1b5e20}
-button:disabled{opacity:.6;cursor:not-allowed}
-.msg{display:none;margin-top:16px;padding:12px 14px;border-radius:6px;font-size:14px;white-space:pre-wrap;word-break:break-word}
-.error{background:#fce8e6;color:#b31412;border:1px solid #f6aea9}
-.status{background:#eef4fa;color:#1f4e78;border:1px solid #c6daee}
-.table-wrap{display:none;margin-top:22px;overflow-x:auto;border:1px solid #e5e7eb;border-radius:8px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th{background:#1f4e78;color:#fff;text-align:left;padding:10px 12px;white-space:nowrap}
-td{padding:0;border-top:1px solid #e5e7eb}
-td input{width:100%;min-width:80px;border:0;background:transparent;font:inherit;padding:8px 12px}
-tr.review td{background:#fff6d6}
-td.del{padding:0 8px;text-align:center}
-td.del span{cursor:pointer;color:#b31412;font-weight:700}
-.hint{font-size:12px;color:#666;margin-top:8px;display:none}
-details{margin-top:16px;font-size:12px;color:#444}
-pre{background:#f4f7f9;padding:10px;border-radius:6px;overflow-x:auto;max-height:220px;white-space:pre-wrap}
-</style>
-</head>
-<body>
-<div class="container">
-  <h1>Image &amp; PDF to Excel Extractor</h1>
-  <p class="subtitle">Extract table data from images and PDFs into an <code>.xlsx</code> file, locally in your browser. No AI APIs, nothing is uploaded.</p>
-
-  <form id="ocrForm">
-    <div class="upload-box" id="drop">
-      <input id="imagesInput" type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,application/pdf" multiple required />
-      <div style="font-size:12px;color:#666;margin-top:8px">or drag &amp; drop images / PDFs here</div>
-    </div>
-    <div class="opts">
-      <label>Layout:
-        <select id="mode">
-          <option value="auto">Auto-detect</option>
-          <option value="inventory">Inventory patterns only</option>
-          <option value="generic">Generic table (any layout)</option>
-        </select>
-      </label>
-      <label><input type="checkbox" id="maxAcc" checked /> Max accuracy (tries 2 image filters, slower)</label>
-      <label><input type="checkbox" id="dedupe" /> Remove duplicate rows</label>
-    </div>
-    <div class="btn-row">
-      <button id="submitBtn" type="submit">Extract Rows</button>
-      <button id="downloadBtn" type="button" class="secondary" style="display:none">Download Excel (.xlsx)</button>
-    </div>
-  </form>
-
-  <div id="statusBox" class="msg status"></div>
-  <div id="errorBox" class="msg error"></div>
-
-  <div id="tableWrap" class="table-wrap"><table id="previewTable"><thead></thead><tbody></tbody></table></div>
-  <div id="hint" class="hint">Yellow rows have low OCR confidence or a suspicious value. Click any cell to correct it before downloading; × deletes a row.</div>
-
-  <details id="unDetails" style="display:none"><summary id="unSummary"></summary><pre id="unText"></pre></details>
-  <details id="rawDetails" style="display:none"><summary>View raw OCR text</summary><pre id="rawText"></pre></details>
-</div>
-
-<script>
-const $ = id => document.getElementById(id);
-const fileInput = $("imagesInput"), submitBtn = $("submitBtn"), downloadBtn = $("downloadBtn");
-let rows = [], unparsed = [];
-
-const showError = m => { $("errorBox").textContent = m; $("errorBox").style.display = "block"; $("statusBox").style.display = "none"; };
-const showStatus = m => { $("statusBox").textContent = m; $("statusBox").style.display = "block"; $("errorBox").style.display = "none"; };
-
-/* ---------- drag & drop ---------- */
-const drop = $("drop");
-["dragenter","dragover"].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.add("over"); }));
-["dragleave","drop"].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.remove("over"); }));
-drop.addEventListener("drop", e => { fileInput.files = e.dataTransfer.files; });
-
-/* ---------- image preprocessing ---------- */
-function loadImg(file) {
-  return new Promise((res, rej) => {
-    const img = new Image(), url = URL.createObjectURL(file);
-    img.onload = () => { URL.revokeObjectURL(url); res(img); };
-    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error("Could not load image: " + file.name)); };
-    img.src = url;
-  });
-}
-function toCanvas(g, w, h) {
-  const c = document.createElement("canvas"); c.width = w; c.height = h;
-  const ctx = c.getContext("2d"), d = ctx.createImageData(w, h);
-  for (let i = 0; i < g.length; i++) { d.data[i*4] = d.data[i*4+1] = d.data[i*4+2] = g[i]; d.data[i*4+3] = 255; }
-  ctx.putImageData(d, 0, 0); return c;
-}
-// Local adaptive threshold (integral image): handles shadows and uneven lighting
-function adaptive(g, w, h) {
-  const half = Math.max(8, (w / 40) | 0), W = w + 1, I = new Float64Array(W * (h + 1)), o = new Uint8ClampedArray(w * h);
-  for (let y = 0; y < h; y++) { let r = 0; for (let x = 0; x < w; x++) { r += g[y*w+x]; I[(y+1)*W+x+1] = I[y*W+x+1] + r; } }
-  for (let y = 0; y < h; y++) {
-    const y1 = Math.max(0, y-half), y2 = Math.min(h-1, y+half);
-    for (let x = 0; x < w; x++) {
-      const x1 = Math.max(0, x-half), x2 = Math.min(w-1, x+half), n = (x2-x1+1)*(y2-y1+1);
-      const s = I[(y2+1)*W+x2+1] - I[y1*W+x2+1] - I[(y2+1)*W+x1] + I[y1*W+x1];
-      o[y*w+x] = g[y*w+x] * n < s * 0.9 ? 0 : 255;
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Image &amp; PDF to Excel Extractor</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: #f4f7f9;
+      margin: 0;
+      padding: 24px;
+      color: #1f2937
     }
-  }
-  return o;
-}
-function makeVariants(img, maxMode) {
-  let scale = Math.min(3, Math.max(1, 2600 / img.width));
-  scale = Math.min(scale, Math.sqrt(10e6 / (img.width * img.height))); // cap memory
-  scale = Math.max(scale, 1);
-  const w = Math.round(img.width * scale), h = Math.round(img.height * scale);
-  const c = document.createElement("canvas"); c.width = w; c.height = h;
-  const ctx = c.getContext("2d", { willReadFrequently: true });
-  ctx.imageSmoothingQuality = "high"; ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h);
-  const p = ctx.getImageData(0, 0, w, h).data, n = w * h, g = new Uint8ClampedArray(n), hist = new Uint32Array(256);
-  for (let i = 0; i < n; i++) { const v = (p[i*4]*.299 + p[i*4+1]*.587 + p[i*4+2]*.114) | 0; g[i] = v; hist[v]++; }
-  let lo = 0, hi = 255, acc = 0;
-  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= n*.01) { lo = v; break; } }
-  acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= n*.01) { hi = v; break; } }
-  const range = Math.max(hi - lo, 1); let sum = 0;
-  for (let i = 0; i < n; i++) { g[i] = Math.max(0, Math.min(255, (g[i]-lo) * 255 / range)); sum += g[i]; }
-  if (sum / n < 110) for (let i = 0; i < n; i++) g[i] = 255 - g[i]; // dark-mode screenshots
-  const v = [{ name: "contrast", canvas: toCanvas(g, w, h) }];
-  if (maxMode) v.push({ name: "adaptive", canvas: toCanvas(adaptive(g, w, h), w, h) });
-  return v;
-}
 
-/* ---------- OCR-tolerant parsing ---------- */
-const fixNum = s => s.replace(/[Oo]/g, "0").replace(/[Il|]/g, "1").replace(/S/g, "5").replace(/B/g, "8");
-const MONTHS = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+    .container {
+      background: #fff;
+      padding: 32px;
+      border-radius: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, .08);
+      max-width: 1000px;
+      margin: 0 auto
+    }
 
-// [Date] [P-Code] [Ref No] [Item Code] [Description] [Qty]
-function parseLog(t) {
-  if (t.length < 5) return null;
-  const date = fixNum(t[0]).replace(/[-.]/g, "/");
-  if (!/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(date)) return null;
-  const code = t[1][0].toUpperCase() + fixNum(t[1].slice(1));
-  const ref = fixNum(t[2]), item = fixNum(t[3]);
-  if (!/^[A-Z]\d{2,5}$/.test(code) || !/^\d{6,12}$/.test(ref) || !/^\d{5,7}$/.test(item)) return null;
-  const rest = t.slice(4);
-  while (rest.length && /^([^\w]+|[a-z])$/.test(rest[rest.length - 1])) rest.pop();   // OCR noise
-  let qty = "";
-  if (rest.length > 1 && /^\d{1,4}$/.test(rest[rest.length - 1])) qty = Number(rest.pop());
-  const desc = rest.join(" ").trim();
-  if (!desc) return null;
-  const [d, m] = date.split("/").map(Number);
-  return { row: { "Date": date, "Code": code, "Reference Number": ref, "Item Code": item, "Item Description": desc, "Quantity": qty },
-           flag: d > 31 || m > 12 || qty === "" };
-}
-// [Item Code] [Description] [Qty] [Expiry] [Batch] [Barcode]
-function parseBarcode(line) {
-  const m = line.match(/^([\dOoIl|S]{6})\s+(.+?)\s+(\d{1,3})\s+([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\s+([A-Za-z0-9]+)\s+([\dOoIlS|\s]{12,17})$/);
-  if (!m) return null;
-  const mon = MONTHS.indexOf(m[4].toLowerCase());
-  return { row: { "Item Code": fixNum(m[1]), "Item Description": m[2].trim(), "Quantity": Number(m[3]),
-                  "Expiry Date": (mon < 0 ? m[4] : m[4][0].toUpperCase() + m[4].slice(1).toLowerCase()) + " " + Number(m[5]) + ", " + m[6],
-                  "Batch Number": m[7].toUpperCase(), "International Barcode": fixNum(m[8].replace(/\s+/g, "")) },
-           flag: mon < 0 };
-}
-// Any layout: split a line into cells wherever there is a wide gap between words
-function genericCells(l) {
-  const cells = []; let cur = [], prev = null;
-  const gap = Math.max(l.h, 10) * 1.0;
-  (l.words || []).forEach(w => {
-    if (!w.text.trim()) return;
-    if (prev && w.bbox.x0 - prev.bbox.x1 > gap) { cells.push(cur.join(" ")); cur = []; }
-    cur.push(w.text); prev = w;
-  });
-  if (cur.length) cells.push(cur.join(" "));
-  return cells.length ? cells : l.text.split(/\s{2,}/);
-}
+    h1 {
+      color: #1f4e78;
+      font-size: 24px;
+      margin: 0 0 8px;
+      text-align: center
+    }
 
-function parseLines(lines, mode, src) {
-  const out = [], un = [];
-  if (mode !== "generic") {
-    lines.forEach(l => {
-      const r = parseLog(l.text.split(" ")) || parseBarcode(l.text);
-      if (r) out.push({ ...r.row, _review: r.flag || l.conf < 70, _conf: l.conf, _src: src });
-      else un.push({ src, text: l.text, conf: l.conf });
-    });
-  }
-  if (mode === "generic" || (mode === "auto" && !out.length)) {
-    un.length = 0;
-    const cells = lines.map(l => ({ c: genericCells(l), l }));
-    const n = Math.max(1, ...cells.map(x => x.c.length));
-    cells.forEach(({ c, l }) => {
-      const r = { _review: l.conf < 70, _conf: l.conf, _src: src };
-      for (let i = 0; i < n; i++) r["Column " + (i + 1)] = c[i] || "";
-      out.push(r);
-    });
-  }
-  return { out, un };
-}
+    .subtitle {
+      color: #555;
+      font-size: 14px;
+      margin: 0 0 22px;
+      text-align: center;
+      line-height: 1.45
+    }
 
-/* ---------- OCR run ---------- */
-async function recognizeLines(worker, canvas) {
-  const { data } = await worker.recognize(canvas);
-  let lines = (data.lines || []).map(l => ({ text: l.text.replace(/\s+/g, " ").trim(), conf: l.confidence || 0, words: l.words || [], h: l.bbox.y1 - l.bbox.y0 })).filter(l => l.text);
-  if (!lines.length) lines = data.text.split(/\r?\n/).map(t => ({ text: t.replace(/\s+/g, " ").trim(), conf: 50, words: [], h: 20 })).filter(l => l.text);
-  return { lines, raw: data.text };
-}
+    .upload-box {
+      border: 2px dashed #1f4e78;
+      border-radius: 8px;
+      padding: 24px 18px;
+      background: #f9fbfd;
+      margin-bottom: 14px;
+      text-align: center
+    }
 
-/* ---------- PDF support ---------- */
-let pdfReady = null;
-function initPdf() {
-  if (!pdfReady) pdfReady = (async () => {
-    // Load the pdf.js worker through a blob URL so it works from GitHub Pages (workers must be same-origin)
-    const code = await (await fetch("https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js")).text();
-    pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
-  })().catch(e => { pdfReady = null; throw new Error("Could not load the PDF engine (check your internet connection)."); });
-  return pdfReady;
-}
-// Digital PDFs: read the embedded text exactly (100% accurate, no OCR needed)
-async function pdfTextLines(page) {
-  const tc = await page.getTextContent();
-  const items = tc.items.filter(i => i.str.trim()).map(i => ({ s: i.str.trim(), x: i.transform[4], y: i.transform[5], w: i.width, h: Math.abs(i.transform[3]) || i.height || 10 }));
-  const lines = [];
-  items.sort((a, b) => b.y - a.y || a.x - b.x).forEach(it => {
-    const L = lines.find(l => Math.abs(l.y - it.y) < Math.max(2, it.h * 0.5));
-    if (L) L.items.push(it); else lines.push({ y: it.y, items: [it] });
-  });
-  return lines.sort((a, b) => b.y - a.y).map(L => {
-    L.items.sort((a, b) => a.x - b.x);
-    return { text: L.items.map(i => i.s).join(" ").replace(/\s+/g, " ").trim(), conf: 100,
-             words: L.items.map(i => ({ text: i.s, bbox: { x0: i.x, x1: i.x + i.w } })), h: Math.max(...L.items.map(i => i.h)) };
-  });
-}
-// Scanned PDFs: render the page to a canvas, then OCR it like an image
-async function renderPdfPage(page) {
-  const v1 = page.getViewport({ scale: 1 });
-  let scale = Math.min(3.5, 2600 / v1.width);
-  scale = Math.max(1, Math.min(scale, Math.sqrt(10e6 / (v1.width * v1.height))));
-  const vp = page.getViewport({ scale }), c = document.createElement("canvas");
-  c.width = Math.round(vp.width); c.height = Math.round(vp.height);
-  const ctx = c.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
-  await page.render({ canvasContext: ctx, viewport: vp }).promise;
-  return c;
-}
+    .upload-box.over {
+      background: #e3eefa
+    }
 
-$("ocrForm").addEventListener("submit", async e => {
-  e.preventDefault();
-  $("errorBox").style.display = "none"; renderPreview([]);
-  const files = Array.from(fileInput.files || []);
-  if (!files.length) return showError("Please select at least one image or PDF.");
-  submitBtn.disabled = true;
-  const mode = $("mode").value, maxMode = $("maxAcc").checked;
-  let worker = null, all = [], allUn = [], raw = "", label = "";
-  try {
-    showStatus("Loading OCR engine...");
-    worker = await Tesseract.createWorker("eng", 1, { logger: m => {
-      if (m.status === "recognizing text") showStatus(`${label} — recognizing ${Math.round(m.progress * 100)}%`);
-    }});
-    await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK, preserve_interword_spaces: "1", user_defined_dpi: "300" });
+    input[type=file] {
+      font-size: 14px;
+      max-width: 100%
+    }
 
-    // Tries each filter on one image/page and keeps the one that parses the most rows
-    const ocrBest = async (source, src, tag) => {
-      let best = null;
-      for (const v of makeVariants(source, maxMode)) {
-        label = `${tag} (${v.name} filter)`;
-        const { lines, raw: txt } = await recognizeLines(worker, v.canvas);
-        const res = parseLines(lines, mode, src);
-        const avg = lines.reduce((s, l) => s + l.conf, 0) / (lines.length || 1);
-        const score = res.out.length * 1000 + avg;
-        if (!best || score > best.score) best = { ...res, score, txt, name: v.name };
+    .opts {
+      display: flex;
+      gap: 18px;
+      flex-wrap: wrap;
+      align-items: center;
+      font-size: 14px;
+      margin-bottom: 16px
+    }
+
+    .opts select {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #cbd5e1
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap
+    }
+
+    button {
+      background: #1f4e78;
+      color: #fff;
+      border: none;
+      padding: 12px 20px;
+      font-size: 15px;
+      font-weight: 600;
+      border-radius: 6px;
+      cursor: pointer;
+      flex: 1;
+      min-width: 200px
+    }
+
+    button:hover:not(:disabled) {
+      background: #163856
+    }
+
+    button.secondary {
+      background: #2e7d32
+    }
+
+    button.secondary:hover:not(:disabled) {
+      background: #1b5e20
+    }
+
+    button:disabled {
+      opacity: .6;
+      cursor: not-allowed
+    }
+
+    .msg {
+      display: none;
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 6px;
+      font-size: 14px;
+      white-space: pre-wrap;
+      word-break: break-word
+    }
+
+    .error {
+      background: #fce8e6;
+      color: #b31412;
+      border: 1px solid #f6aea9
+    }
+
+    .status {
+      background: #eef4fa;
+      color: #1f4e78;
+      border: 1px solid #c6daee
+    }
+
+    .table-wrap {
+      display: none;
+      margin-top: 22px;
+      overflow-x: auto;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px
+    }
+
+    th {
+      background: #1f4e78;
+      color: #fff;
+      text-align: left;
+      padding: 10px 12px;
+      white-space: nowrap
+    }
+
+    td {
+      padding: 0;
+      border-top: 1px solid #e5e7eb
+    }
+
+    td input {
+      width: 100%;
+      min-width: 80px;
+      border: 0;
+      background: transparent;
+      font: inherit;
+      padding: 8px 12px
+    }
+
+    tr.review td {
+      background: #fff6d6
+    }
+
+    th input {
+      background: transparent;
+      color: #fff;
+      border: 0;
+      border-bottom: 1px dashed rgba(255, 255, 255, .4);
+      font: inherit;
+      font-weight: 600;
+      width: 100%;
+      min-width: 80px;
+      padding: 0
+    }
+
+    td.del {
+      padding: 0 8px;
+      text-align: center
+    }
+
+    td.del span {
+      cursor: pointer;
+      color: #b31412;
+      font-weight: 700
+    }
+
+    .hint {
+      font-size: 12px;
+      color: #666;
+      margin-top: 8px;
+      display: none
+    }
+
+    details {
+      margin-top: 16px;
+      font-size: 12px;
+      color: #444
+    }
+
+    pre {
+      background: #f4f7f9;
+      padding: 10px;
+      border-radius: 6px;
+      overflow-x: auto;
+      max-height: 220px;
+      white-space: pre-wrap
+    }
+  </style>
+</head>
+
+<body>
+  <div class="container">
+    <h1>Image &amp; PDF to Excel Extractor</h1>
+    <p class="subtitle">Extract table data from images and PDFs into an <code>.xlsx</code> file, locally in your
+      browser. No AI APIs, nothing is uploaded.</p>
+
+    <form id="ocrForm">
+      <div class="upload-box" id="drop">
+        <input id="imagesInput" type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,application/pdf" multiple required />
+        <div style="font-size:12px;color:#666;margin-top:8px">or drag &amp; drop images / PDFs here</div>
+      </div>
+      <div class="opts">
+        <label>Layout:
+          <select id="mode">
+            <option value="auto">Auto-detect</option>
+            <option value="inventory">Inventory patterns only</option>
+            <option value="generic">Generic table (any layout)</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="maxAcc" checked /> Max accuracy (tries 2 image filters, slower)</label>
+        <label><input type="checkbox" id="dedupe" /> Remove duplicate rows</label>
+        <label><input type="checkbox" id="scanBc" checked /> Scan barcodes (exact decode)</label>
+      </div>
+      <div class="btn-row">
+        <button id="submitBtn" type="submit">Extract Rows</button>
+        <button id="downloadBtn" type="button" class="secondary" style="display:none">Download Excel (.xlsx)</button>
+      </div>
+    </form>
+
+    <div id="statusBox" class="msg status"></div>
+    <div id="errorBox" class="msg error"></div>
+
+    <div id="tableWrap" class="table-wrap">
+      <table id="previewTable">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="hint" class="hint">Yellow rows have low OCR confidence or a suspicious value. Click any cell to correct it
+      before downloading; × deletes a row.</div>
+
+    <details id="unDetails" style="display:none">
+      <summary id="unSummary"></summary>
+      <pre id="unText"></pre>
+    </details>
+    <details id="rawDetails" style="display:none">
+      <summary>View raw OCR text</summary>
+      <pre id="rawText"></pre>
+    </details>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const fileInput = $("imagesInput"), submitBtn = $("submitBtn"), downloadBtn = $("downloadBtn");
+    let rows = [], unparsed = [];
+
+    const showError = m => { $("errorBox").textContent = m; $("errorBox").style.display = "block"; $("statusBox").style.display = "none"; };
+    const showStatus = m => { $("statusBox").textContent = m; $("statusBox").style.display = "block"; $("errorBox").style.display = "none"; };
+
+    /* ---------- drag & drop ---------- */
+    const drop = $("drop");
+    ["dragenter", "dragover"].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.add("over"); }));
+    ["dragleave", "drop"].forEach(n => drop.addEventListener(n, e => { e.preventDefault(); drop.classList.remove("over"); }));
+    drop.addEventListener("drop", e => { fileInput.files = e.dataTransfer.files; });
+
+    /* ---------- image preprocessing ---------- */
+    function loadImg(file) {
+      return new Promise((res, rej) => {
+        const img = new Image(), url = URL.createObjectURL(file);
+        img.onload = () => { URL.revokeObjectURL(url); res(img); };
+        img.onerror = () => { URL.revokeObjectURL(url); rej(new Error("Could not load image: " + file.name)); };
+        img.src = url;
+      });
+    }
+    function toCanvas(g, w, h) {
+      const c = document.createElement("canvas"); c.width = w; c.height = h;
+      const ctx = c.getContext("2d"), d = ctx.createImageData(w, h);
+      for (let i = 0; i < g.length; i++) { d.data[i * 4] = d.data[i * 4 + 1] = d.data[i * 4 + 2] = g[i]; d.data[i * 4 + 3] = 255; }
+      ctx.putImageData(d, 0, 0); return c;
+    }
+    // Local adaptive threshold (integral image): handles shadows and uneven lighting
+    function adaptive(g, w, h) {
+      const half = Math.max(8, (w / 40) | 0), W = w + 1, I = new Float64Array(W * (h + 1)), o = new Uint8ClampedArray(w * h);
+      for (let y = 0; y < h; y++) { let r = 0; for (let x = 0; x < w; x++) { r += g[y * w + x]; I[(y + 1) * W + x + 1] = I[y * W + x + 1] + r; } }
+      for (let y = 0; y < h; y++) {
+        const y1 = Math.max(0, y - half), y2 = Math.min(h - 1, y + half);
+        for (let x = 0; x < w; x++) {
+          const x1 = Math.max(0, x - half), x2 = Math.min(w - 1, x + half), n = (x2 - x1 + 1) * (y2 - y1 + 1);
+          const s = I[(y2 + 1) * W + x2 + 1] - I[y1 * W + x2 + 1] - I[(y2 + 1) * W + x1] + I[y1 * W + x1];
+          o[y * w + x] = g[y * w + x] * n < s * 0.9 ? 0 : 255;
+        }
       }
-      return best;
-    };
-    const addResult = (best, src) => {
-      raw += `--- ${src} (${best.name}) ---\n${best.txt}\n\n`;
-      all = all.concat(best.out); allUn = allUn.concat(best.un);
-    };
+      return o;
+    }
+    function makeVariants(img, maxMode) {
+      let scale = Math.min(3, Math.max(1, 2600 / img.width));
+      scale = Math.min(scale, Math.sqrt(10e6 / (img.width * img.height))); // cap memory
+      scale = Math.max(scale, 1);
+      const w = Math.round(img.width * scale), h = Math.round(img.height * scale);
+      const c = document.createElement("canvas"); c.width = w; c.height = h;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.imageSmoothingQuality = "high"; ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h); ctx.drawImage(img, 0, 0, w, h);
+      const p = ctx.getImageData(0, 0, w, h).data, n = w * h, g = new Uint8ClampedArray(n), hist = new Uint32Array(256);
+      for (let i = 0; i < n; i++) { const v = (p[i * 4] * .299 + p[i * 4 + 1] * .587 + p[i * 4 + 2] * .114) | 0; g[i] = v; hist[v]++; }
+      let lo = 0, hi = 255, acc = 0;
+      for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= n * .01) { lo = v; break; } }
+      acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= n * .01) { hi = v; break; } }
+      const range = Math.max(hi - lo, 1); let sum = 0;
+      for (let i = 0; i < n; i++) { g[i] = Math.max(0, Math.min(255, (g[i] - lo) * 255 / range)); sum += g[i]; }
+      if (sum / n < 110) for (let i = 0; i < n; i++) g[i] = 255 - g[i]; // dark-mode screenshots
+      const v = [{ name: "contrast", canvas: toCanvas(g, w, h) }];
+      if (maxMode) v.push({ name: "adaptive", canvas: toCanvas(adaptive(g, w, h), w, h) });
+      return v;
+    }
 
-    for (let i = 0; i < files.length; i++) {
-      const f = files[i], tag = `File ${i + 1}/${files.length}`;
-      if (/\.pdf$/i.test(f.name) || f.type === "application/pdf") {
-        label = `${tag}: opening PDF`; showStatus(label + "...");
-        await initPdf();
-        const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
-        for (let p = 1; p <= pdf.numPages; p++) {
-          const page = await pdf.getPage(p), src = `${f.name} p.${p}`;
-          label = `${tag} page ${p}/${pdf.numPages}`; showStatus(label + "...");
-          const lines = await pdfTextLines(page);
-          if (lines.reduce((s, l) => s + l.text.length, 0) >= 20) {            // digital PDF
-            addResult({ ...parseLines(lines, mode, src), txt: lines.map(l => l.text).join("\n"), name: "PDF text layer" }, src);
-          } else {                                                                // scanned PDF
-            addResult(await ocrBest(await renderPdfPage(page), src, `${tag} page ${p}/${pdf.numPages} scan`), src);
+    /* ---------- OCR-tolerant parsing ---------- */
+    const fixNum = s => s.replace(/[Oo]/g, "0").replace(/[Il|]/g, "1").replace(/S/g, "5").replace(/B/g, "8");
+    const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+    // [Date] [P-Code] [Ref No] [Item Code] [Description] [Qty]
+    function parseLog(t) {
+      if (t.length < 5) return null;
+      const date = fixNum(t[0]).replace(/[-.]/g, "/");
+      if (!/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(date)) return null;
+      const code = t[1][0].toUpperCase() + fixNum(t[1].slice(1));
+      const ref = fixNum(t[2]), item = fixNum(t[3]);
+      if (!/^[A-Z]\d{2,5}$/.test(code) || !/^\d{6,12}$/.test(ref) || !/^\d{5,7}$/.test(item)) return null;
+      const rest = t.slice(4);
+      while (rest.length && /^([^\w]+|[a-z])$/.test(rest[rest.length - 1])) rest.pop();   // OCR noise
+      let qty = "";
+      if (rest.length > 1 && /^\d{1,4}$/.test(rest[rest.length - 1])) qty = Number(rest.pop());
+      const desc = rest.join(" ").trim();
+      if (!desc) return null;
+      const [d, m] = date.split("/").map(Number);
+      return { type: "log", vals: [date, code, ref, item, desc, qty], flag: d > 31 || m > 12 || qty === "" };
+    }
+    // [Item Code] [Description] [Qty] [Expiry] [Batch] [Barcode]
+    function parseBarcode(line) {
+      const m = line.match(/^([\dOoIl|S]{6})\s+(.+?)\s+(\d{1,3})\s+([A-Za-z]{3})[A-Za-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\s+([A-Za-z0-9]+)\s+([\dOoIlS|\s]{12,17})$/);
+      if (!m) return null;
+      const mon = MONTHS.indexOf(m[4].toLowerCase());
+      return {
+        type: "barcode", flag: mon < 0, vals: [fixNum(m[1]), m[2].trim(), Number(m[3]),
+        (mon < 0 ? m[4] : m[4][0].toUpperCase() + m[4].slice(1).toLowerCase()) + " " + Number(m[5]) + ", " + m[6],
+        m[7].toUpperCase(), fixNum(m[8].replace(/\s+/g, ""))]
+      };
+    }
+    // Any layout: split a line into cells wherever there is a wide gap between words
+    // Table borders are often read by OCR as "|", "=", "I" etc. Treat them as column dividers (and drop them), not as text.
+    const SEP = /[|=¦‖│┃║]+/;
+    const SEP_ONLY = /^([|=¦‖│┃║!_~\[\]{}\\\/]+|[Il])$/;
+    function genericCells(l) {
+      const cells = []; let cur = [], prev = null;
+      const gap = Math.max(l.h, 10) * 1.0;
+      const flush = () => { if (cur.length) cells.push(cur.join(" ")); cur = []; };
+      (l.words || []).forEach(w => {
+        const t = w.text.trim(); if (!t) return;
+        if (SEP_ONLY.test(t)) { flush(); prev = w; return; }
+        if (prev && w.bbox.x0 - prev.bbox.x1 > gap) flush();
+        t.split(SEP).forEach((part, j) => { if (j > 0) flush(); if (part.trim()) cur.push(part.trim()); });
+        if (SEP.test(t.slice(-1))) flush();
+        prev = w;
+      });
+      flush();
+      return cells.length ? cells : l.text.split(/\s*[|=¦‖│┃║]+\s*|\s{2,}/).map(x => x.trim()).filter(Boolean);
+    }
+
+    const numericCols = new Set(), hdrMemory = {}, usedHdr = new Set();
+    const QTY_IDX = { log: 5, barcode: 2 };
+    const uniq = a => { const seen = {}; return a.map((n, i) => { n = (n || "").trim() || "Column " + (i + 1); seen[n] = (seen[n] || 0) + 1; return seen[n] > 1 ? n + " " + seen[n] : n; }); };
+
+    // Column names = the header text printed in the image/PDF itself (looked for just above the first data row)
+    function namesFor(lines, firstIdx, n, type) {
+      let exact = null, near = null, eK = -1, nK = -1;
+      for (let k = firstIdx - 1; k >= Math.max(0, firstIdx - 3); k--) {
+        const c = genericCells(lines[k]);
+        if (c.length === n && !exact) { exact = c; eK = k; } else if (c.length >= 2 && !near) { near = c; nK = k; }
+      }
+      const c = exact || near;
+      if (c) usedHdr.add(lines[exact ? eK : nK].text);
+      if (c) return (hdrMemory[type] = uniq(Array.from({ length: n }, (_, i) => c[i])));
+      return hdrMemory[type] || uniq(Array.from({ length: n }, () => ""));   // header on an earlier page, else "Column N"
+    }
+
+    function parseLines(lines, mode, src) {
+      const out = [], un = [];
+      if (mode !== "generic") {
+        const found = [], firstIdx = {};
+        lines.forEach((l, i) => {
+          const r = parseLog(l.text.split(" ")) || parseBarcode(l.text);
+          if (r) { if (!(r.type in firstIdx)) firstIdx[r.type] = i; found.push({ r, l }); }
+          else un.push({ src, text: l.text, conf: l.confidence ?? l.conf });
+        });
+        const names = {};
+        Object.keys(firstIdx).forEach(t => { names[t] = namesFor(lines, firstIdx[t], 6, t); numericCols.add(names[t][QTY_IDX[t]]); });
+        found.forEach(({ r, l }) => {
+          const row = { _review: r.flag || l.conf < 70, _conf: l.conf, _src: src, _y: l.yFrac };
+          names[r.type].forEach((nm, i) => { row[nm] = r.vals[i]; });
+          out.push(row);
+        });
+        for (let i = un.length - 1; i >= 0; i--) if (usedHdr.has(un[i].text)) un.splice(i, 1);   // header line is not an error
+      }
+      if (mode === "generic" || (mode === "auto" && !out.length)) {
+        un.length = 0;
+        const cells = lines.map(l => ({ c: genericCells(l), l }));
+        const n = Math.max(1, ...cells.map(x => x.c.length));
+        let names = uniq(Array.from({ length: n }, () => "")), start = 0;
+        // header = first of the top 3 lines that has 2+ cells and no digits (skips titles / junk above it)
+        const hi = cells.slice(0, 3).findIndex(x => x.c.length >= 2 && !x.c.some(t => /\d/.test(t)));
+        if (hi >= 0) {
+          names = hdrMemory.generic = uniq(Array.from({ length: n }, (_, i) => cells[hi].c[i])); start = hi + 1;
+          cells.slice(0, hi).forEach(x => un.push({ src, text: x.l.text, conf: x.l.conf }));
+        } else if (hdrMemory.generic && hdrMemory.generic.length >= n) names = hdrMemory.generic.slice(0, n);
+        cells.slice(start).forEach(({ c, l }) => {
+          const r = { _review: l.conf < 70, _conf: l.conf, _src: src, _y: l.yFrac };
+          names.forEach((nm, i) => { r[nm] = c[i] || ""; });
+          out.push(r);
+        });
+      }
+      return { out, un };
+    }
+
+    /* ---------- OCR run ---------- */
+    async function recognizeLines(worker, canvas) {
+      const { data } = await worker.recognize(canvas);
+      let lines = (data.lines || []).map(l => ({ text: l.text.replace(/\s+/g, " ").trim(), conf: l.confidence || 0, words: l.words || [], h: l.bbox.y1 - l.bbox.y0, yFrac: (l.bbox.y0 + l.bbox.y1) / 2 / canvas.height })).filter(l => l.text);
+      if (!lines.length) lines = data.text.split(/\r?\n/).map(t => ({ text: t.replace(/\s+/g, " ").trim(), conf: 50, words: [], h: 20 })).filter(l => l.text);
+      return { lines, raw: data.text };
+    }
+
+    /* ---------- barcode decoding (reads the actual bars, not the printed digits) ---------- */
+    const BC_COL = "Barcode (scanned)";
+    let zxReader = null; const zxHints = typeof ZXing !== "undefined" ? new Map([[ZXing.DecodeHintType.TRY_HARDER, true]]) : null;
+    const tick = () => new Promise(r => setTimeout(r));
+    async function detectBarcodes(source) {
+      const w0 = source.width, h0 = source.height;
+      const sc = w0 > 3000 ? 3000 / w0 : Math.min(2, Math.max(1, 1600 / w0));
+      const W = Math.round(w0 * sc), H = Math.round(h0 * sc), SH = Math.min(H, 260);
+      const c = document.createElement("canvas"); c.width = W; c.height = H;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H); ctx.drawImage(source, 0, 0, W, H);
+      const found = [];
+      const add = (v, f, y) => {
+        v = String(v || "").trim(); if (!v) return;
+        if (found.some(b => b.value === v && Math.abs(b.y - y / H) < (SH * 0.6) / H)) return;   // same code seen by overlapping tiles
+        found.push({ value: v, format: f, y: y / H });
+      };
+      if ("BarcodeDetector" in window) {              // native decoder (Chrome / Edge / Android / newer Safari)
+        try { (await new BarcodeDetector().detect(c)).forEach(b => { const ys = (b.cornerPoints || []).map(p => p.y); add(b.rawValue, b.format, ys.length ? (Math.min(...ys) + Math.max(...ys)) / 2 : H / 2); }); } catch (e) { }
+      }
+      if (typeof ZXing !== "undefined") {             // ZXing fallback: scan overlapping tiles so many barcodes per page are found
+        zxReader = zxReader || new ZXing.MultiFormatReader();
+        const cols = W > 1400 ? [[0, .6], [.4, 1]] : [[0, 1]]; let n = 0;
+        for (let y = 0; y < H; y += SH / 2) {
+          const hh = Math.min(SH, H - y); if (hh < 40) break;
+          for (const [a, b] of cols) {
+            const x = Math.round(W * a), ww = Math.round(W * (b - a)), d = ctx.getImageData(x, y, ww, hh).data, lum = new Uint8ClampedArray(ww * hh);
+            for (let i = 0; i < lum.length; i++) lum[i] = (d[i * 4] * .299 + d[i * 4 + 1] * .587 + d[i * 4 + 2] * .114) | 0;
+            try {
+              const r = zxReader.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.RGBLuminanceSource(lum, ww, hh))), zxHints);
+              const pts = r.getResultPoints() || [];
+              add(r.getText(), ZXing.BarcodeFormat[r.getBarcodeFormat()], pts.length ? y + pts.reduce((s, p) => s + p.getY(), 0) / pts.length : y + hh / 2);
+            } catch (e) { }
+            if (++n % 6 === 0) await tick();
           }
         }
-      } else {
-        const img = await loadImg(f);
-        addResult(await ocrBest(img, f.name, `${tag}`), f.name);
       }
+      return found;
+    }
+    function lev(a, b) {
+      const m = []; for (let i = 0; i <= a.length; i++) m[i] = [i];
+      for (let j = 1; j <= b.length; j++) m[0][j] = j;
+      for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) m[i][j] = Math.min(m[i - 1][j] + 1, m[i][j - 1] + 1, m[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      return m[a.length][b.length];
+    }
+    // Put each decoded barcode on its row: 1) printed digits that match it, 2) closest row vertically, 3) otherwise its own row
+    function attachBarcodes(out, codes, src) {
+      if (!codes.length) return;
+      const used = new Set(), cells = r => Object.keys(r).filter(k => k[0] !== "_" && k !== BC_COL).map(k => String(r[k]).replace(/\s+/g, ""));
+      codes.forEach(c => {
+        let best = null, bd = 3;
+        out.forEach(r => { if (r[BC_COL]) return; cells(r).forEach(v => { if (v.length >= 6 && Math.abs(v.length - c.value.length) <= 1) { const e = lev(v, c.value); if (e < bd) { bd = e; best = r; } } }); });
+        if (best) { best[BC_COL] = c.value; used.add(c); }
+      });
+      const ys = out.map(r => r._y).filter(y => y != null).sort((a, b) => a - b), gaps = ys.slice(1).map((y, i) => y - ys[i]).sort((a, b) => a - b);
+      const pitch = gaps.length ? gaps[gaps.length >> 1] || .05 : .05;
+      codes.filter(c => !used.has(c)).forEach(c => {
+        let best = null, bd = Math.max(.02, pitch * .75);
+        out.forEach(r => { if (r[BC_COL] || r._y == null) return; const dd = Math.abs(r._y - c.y); if (dd < bd) { bd = dd; best = r; } });
+        if (best) { best[BC_COL] = c.value; used.add(c); }
+      });
+      codes.filter(c => !used.has(c)).forEach(c => out.push({ [BC_COL]: c.value, _review: true, _conf: 100, _src: src, _y: c.y }));
     }
 
-    if ($("dedupe").checked) {
-      const seen = new Set();
-      all = all.filter(r => { const k = JSON.stringify(Object.entries(r).filter(([a]) => a[0] !== "_" ).map(x => x[1])); if (seen.has(k)) return false; seen.add(k); return true; });
+    /* ---------- PDF support ---------- */
+    let pdfReady = null;
+    function initPdf() {
+      if (!pdfReady) pdfReady = (async () => {
+        // Load the pdf.js worker through a blob URL so it works from GitHub Pages (workers must be same-origin)
+        const code = await (await fetch("https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js")).text();
+        pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+      })().catch(e => { pdfReady = null; throw new Error("Could not load the PDF engine (check your internet connection)."); });
+      return pdfReady;
     }
-    unparsed = allUn;
-    $("rawText").textContent = raw.trim(); $("rawDetails").style.display = "block";
-    renderUnparsed();
-    if (!all.length) return showError("No text could be read. Try a sharper image, or check 'View raw OCR text' below.");
-    renderPreview(all);
-    const rev = all.filter(r => r._review).length;
-    showStatus(`Extracted ${all.length} rows${rev ? `, ${rev} highlighted for review` : ""}. Fix anything wrong, then download.`);
-  } catch (err) {
-    showError("Error: " + (err.message || "Failed to process images."));
-  } finally {
-    if (worker) await worker.terminate();
-    submitBtn.disabled = false;
-  }
-});
+    // Digital PDFs: read the embedded text exactly (100% accurate, no OCR needed)
+    async function pdfTextLines(page) {
+      const tc = await page.getTextContent(), pageH = page.getViewport({ scale: 1 }).height;
+      const items = tc.items.filter(i => i.str.trim()).map(i => ({ s: i.str.trim(), x: i.transform[4], y: i.transform[5], w: i.width, h: Math.abs(i.transform[3]) || i.height || 10 }));
+      const lines = [];
+      items.sort((a, b) => b.y - a.y || a.x - b.x).forEach(it => {
+        const L = lines.find(l => Math.abs(l.y - it.y) < Math.max(2, it.h * 0.5));
+        if (L) L.items.push(it); else lines.push({ y: it.y, items: [it] });
+      });
+      return lines.sort((a, b) => b.y - a.y).map(L => {
+        L.items.sort((a, b) => a.x - b.x);
+        return {
+          text: L.items.map(i => i.s).join(" ").replace(/\s+/g, " ").trim(), conf: 100, yFrac: 1 - L.y / pageH,
+          words: L.items.map(i => ({ text: i.s, bbox: { x0: i.x, x1: i.x + i.w } })), h: Math.max(...L.items.map(i => i.h))
+        };
+      });
+    }
+    // Scanned PDFs: render the page to a canvas, then OCR it like an image
+    async function renderPdfPage(page) {
+      const v1 = page.getViewport({ scale: 1 });
+      let scale = Math.min(3.5, 2600 / v1.width);
+      scale = Math.max(1, Math.min(scale, Math.sqrt(10e6 / (v1.width * v1.height))));
+      const vp = page.getViewport({ scale }), c = document.createElement("canvas");
+      c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      const ctx = c.getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      return c;
+    }
 
-/* ---------- preview (editable) ---------- */
-const headersOf = rs => { const h = []; rs.forEach(r => Object.keys(r).forEach(k => { if (k[0] !== "_" && !h.includes(k)) h.push(k); })); return h; };
-function renderPreview(rs) {
-  rows = rs;
-  const thead = $("previewTable").querySelector("thead"), tbody = $("previewTable").querySelector("tbody");
-  thead.innerHTML = tbody.innerHTML = "";
-  if (!rs.length) { $("tableWrap").style.display = $("hint").style.display = "none"; downloadBtn.style.display = "none"; return; }
-  const hs = headersOf(rs), tr0 = document.createElement("tr");
-  hs.concat(["Source", ""]).forEach(h => { const th = document.createElement("th"); th.textContent = h; tr0.appendChild(th); });
-  thead.appendChild(tr0);
-  rs.forEach(r => {
-    const tr = document.createElement("tr"); if (r._review) tr.className = "review";
-    hs.forEach(h => {
-      const td = document.createElement("td"), inp = document.createElement("input");
-      inp.value = r[h] ?? ""; inp.addEventListener("input", () => { r[h] = inp.value; });
-      td.appendChild(inp); tr.appendChild(td);
+    $("ocrForm").addEventListener("submit", async e => {
+      e.preventDefault();
+      $("errorBox").style.display = "none"; renderPreview([]); numericCols.clear(); usedHdr.clear(); for (const k in hdrMemory) delete hdrMemory[k];
+      const files = Array.from(fileInput.files || []);
+      if (!files.length) return showError("Please select at least one image or PDF.");
+      submitBtn.disabled = true;
+      const mode = $("mode").value, maxMode = $("maxAcc").checked, scanBc = $("scanBc").checked;
+      let worker = null, all = [], allUn = [], raw = "", label = "";
+      try {
+        showStatus("Loading OCR engine...");
+        worker = await Tesseract.createWorker("eng", 1, {
+          logger: m => {
+            if (m.status === "recognizing text") showStatus(`${label} — recognizing ${Math.round(m.progress * 100)}%`);
+          }
+        });
+        await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK, preserve_interword_spaces: "1", user_defined_dpi: "300" });
+
+        // Tries each filter on one image/page and keeps the one that parses the most rows
+        const ocrBest = async (source, src, tag) => {
+          let best = null;
+          for (const v of makeVariants(source, maxMode)) {
+            label = `${tag} (${v.name} filter)`;
+            const { lines, raw: txt } = await recognizeLines(worker, v.canvas);
+            const res = parseLines(lines, mode, src);
+            const avg = lines.reduce((s, l) => s + l.conf, 0) / (lines.length || 1);
+            const score = res.out.length * 1000 + avg;
+            if (!best || score > best.score) best = { ...res, score, txt, name: v.name };
+          }
+          return best;
+        };
+        const addResult = (best, src) => {
+          raw += `--- ${src} (${best.name}) ---\n${best.txt}\n\n`;
+          all = all.concat(best.out); allUn = allUn.concat(best.un);
+        };
+
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i], tag = `File ${i + 1}/${files.length}`;
+          if (/\.pdf$/i.test(f.name) || f.type === "application/pdf") {
+            label = `${tag}: opening PDF`; showStatus(label + "...");
+            await initPdf();
+            const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
+            for (let p = 1; p <= pdf.numPages; p++) {
+              const page = await pdf.getPage(p), src = `${f.name} p.${p}`;
+              label = `${tag} page ${p}/${pdf.numPages}`; showStatus(label + "...");
+              const lines = await pdfTextLines(page);
+              if (lines.reduce((s, l) => s + l.text.length, 0) >= 20) {            // digital PDF
+                const res = { ...parseLines(lines, mode, src), txt: lines.map(l => l.text).join("\n"), name: "PDF text layer" };
+                if (scanBc) { label = `${tag} page ${p}: scanning barcodes`; showStatus(label + "..."); attachBarcodes(res.out, await detectBarcodes(await renderPdfPage(page)), src); }
+                addResult(res, src);
+              } else {                                                                // scanned PDF
+                const cv = await renderPdfPage(page);
+                const best = await ocrBest(cv, src, `${tag} page ${p}/${pdf.numPages} scan`);
+                if (scanBc) { label = `${tag} page ${p}: scanning barcodes`; showStatus(label + "..."); attachBarcodes(best.out, await detectBarcodes(cv), src); }
+                addResult(best, src);
+              }
+            }
+          } else {
+            const img = await loadImg(f);
+            const best = await ocrBest(img, f.name, `${tag}`);
+            if (scanBc) { label = `${tag}: scanning barcodes`; showStatus(label + "..."); attachBarcodes(best.out, await detectBarcodes(img), f.name); }
+            addResult(best, f.name);
+          }
+        }
+
+        if ($("dedupe").checked) {
+          const seen = new Set();
+          all = all.filter(r => { const k = JSON.stringify(Object.entries(r).filter(([a]) => a[0] !== "_").map(x => x[1])); if (seen.has(k)) return false; seen.add(k); return true; });
+        }
+        unparsed = allUn;
+        $("rawText").textContent = raw.trim(); $("rawDetails").style.display = "block";
+        renderUnparsed();
+        if (!all.length) return showError("No text could be read. Try a sharper image, or check 'View raw OCR text' below.");
+        renderPreview(all);
+        const rev = all.filter(r => r._review).length;
+        showStatus(`Extracted ${all.length} rows${rev ? `, ${rev} highlighted for review` : ""}. Fix anything wrong, then download.`);
+      } catch (err) {
+        showError("Error: " + (err.message || "Failed to process images."));
+      } finally {
+        if (worker) await worker.terminate();
+        submitBtn.disabled = false;
+      }
     });
-    const s = document.createElement("td"); s.style.padding = "8px 12px"; s.style.whiteSpace = "nowrap"; s.textContent = r._src; tr.appendChild(s);
-    const d = document.createElement("td"); d.className = "del"; d.innerHTML = "<span title='Delete row'>×</span>";
-    d.firstChild.addEventListener("click", () => { rows.splice(rows.indexOf(r), 1); renderPreview(rows); });
-    tr.appendChild(d); tbody.appendChild(tr);
-  });
-  $("tableWrap").style.display = "block"; $("hint").style.display = "block"; downloadBtn.style.display = "inline-block";
-}
-function renderUnparsed() {
-  const box = $("unDetails");
-  if (!unparsed.length || !rows.length && false) { box.style.display = "none"; return; }
-  $("unSummary").textContent = `${unparsed.length} line(s) were not recognised as rows (also saved in the "Needs Review" sheet)`;
-  $("unText").textContent = unparsed.map(u => `[${u.src}] ${u.text}`).join("\n");
-  box.style.display = "block";
-}
 
-/* ---------- Excel export ---------- */
-downloadBtn.addEventListener("click", () => {
-  if (!rows.length) return;
-  const hs = headersOf(rows).concat(["Source Image"]);
-  const aoa = [hs].concat(rows.map(r => hs.map(h => {
-    const v = h === "Source Image" ? r._src : (r[h] ?? "");
-    return h === "Quantity" && /^\d+$/.test(String(v).trim()) ? Number(v) : String(v);   // IDs/barcodes stay text
-  })));
-  const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws["!cols"] = hs.map((h, c) => ({ wch: Math.min(60, Math.max(h.length + 2, ...aoa.slice(1).map(r => String(r[c]).length + 2))) }));
-  ws["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length, c: hs.length - 1 } }) };
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, "Extracted Data");
-  if (unparsed.length) {
-    const w2 = XLSX.utils.aoa_to_sheet([["Source Image", "Unrecognised Text", "OCR Confidence %"]].concat(unparsed.map(u => [u.src, u.text, Math.round(u.conf)])));
-    w2["!cols"] = [{ wch: 28 }, { wch: 90 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, w2, "Needs Review");
-  }
-  XLSX.writeFile(wb, "Extracted_Inventory_Data.xlsx");
-});
-</script>
+    /* ---------- preview (editable) ---------- */
+    const headersOf = rs => { const h = []; rs.forEach(r => Object.keys(r).forEach(k => { if (k[0] !== "_" && !h.includes(k)) h.push(k); })); return h; };
+    function renderPreview(rs) {
+      rows = rs;
+      const thead = $("previewTable").querySelector("thead"), tbody = $("previewTable").querySelector("tbody");
+      thead.innerHTML = tbody.innerHTML = "";
+      if (!rs.length) { $("tableWrap").style.display = $("hint").style.display = "none"; downloadBtn.style.display = "none"; return; }
+      const hs = headersOf(rs), tr0 = document.createElement("tr");
+      hs.forEach(h => {
+        const th = document.createElement("th"), inp = document.createElement("input");
+        inp.value = h; inp.title = "Click to rename this column";
+        inp.addEventListener("change", () => renameCol(h, inp.value));
+        th.appendChild(inp); tr0.appendChild(th);
+      });
+      ["Source", ""].forEach(h => { const th = document.createElement("th"); th.textContent = h; tr0.appendChild(th); });
+      thead.appendChild(tr0);
+      rs.forEach(r => {
+        const tr = document.createElement("tr"); if (r._review) tr.className = "review";
+        hs.forEach(h => {
+          const td = document.createElement("td"), inp = document.createElement("input");
+          inp.value = r[h] ?? ""; inp.addEventListener("input", () => { r[h] = inp.value; });
+          td.appendChild(inp); tr.appendChild(td);
+        });
+        const s = document.createElement("td"); s.style.padding = "8px 12px"; s.style.whiteSpace = "nowrap"; s.textContent = r._src; tr.appendChild(s);
+        const d = document.createElement("td"); d.className = "del"; d.innerHTML = "<span title='Delete row'>×</span>";
+        d.firstChild.addEventListener("click", () => { rows.splice(rows.indexOf(r), 1); renderPreview(rows); });
+        tr.appendChild(d); tbody.appendChild(tr);
+      });
+      $("tableWrap").style.display = "block"; $("hint").style.display = "block"; downloadBtn.style.display = "inline-block";
+    }
+    function renameCol(oldN, newN) {
+      newN = newN.trim();
+      if (!newN || newN === oldN || headersOf(rows).includes(newN)) return renderPreview(rows);
+      rows = rows.map(r => { const o = {}; Object.keys(r).forEach(k => { o[k === oldN ? newN : k] = r[k]; }); return o; });
+      if (numericCols.has(oldN)) { numericCols.delete(oldN); numericCols.add(newN); }
+      renderPreview(rows);
+    }
+    function renderUnparsed() {
+      const box = $("unDetails");
+      if (!unparsed.length || !rows.length && false) { box.style.display = "none"; return; }
+      $("unSummary").textContent = `${unparsed.length} line(s) were not recognised as rows (also saved in the "Needs Review" sheet)`;
+      $("unText").textContent = unparsed.map(u => `[${u.src}] ${u.text}`).join("\n");
+      box.style.display = "block";
+    }
+
+    /* ---------- Excel export ---------- */
+    downloadBtn.addEventListener("click", () => {
+      if (!rows.length) return;
+      const hs = headersOf(rows).concat(["Source Image"]);
+      const aoa = [hs].concat(rows.map(r => hs.map(h => {
+        const v = h === "Source Image" ? r._src : (r[h] ?? "");
+        return numericCols.has(h) && /^\d+$/.test(String(v).trim()) ? Number(v) : String(v);   // IDs/barcodes stay text
+      })));
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws["!cols"] = hs.map((h, c) => ({ wch: Math.min(60, Math.max(h.length + 2, ...aoa.slice(1).map(r => String(r[c]).length + 2))) }));
+      ws["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length, c: hs.length - 1 } }) };
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Extracted Data");
+      if (unparsed.length) {
+        const w2 = XLSX.utils.aoa_to_sheet([["Source Image", "Unrecognised Text", "OCR Confidence %"]].concat(unparsed.map(u => [u.src, u.text, Math.round(u.conf)])));
+        w2["!cols"] = [{ wch: 28 }, { wch: 90 }, { wch: 18 }];
+        XLSX.utils.book_append_sheet(wb, w2, "Needs Review");
+      }
+      XLSX.writeFile(wb, "Extracted_Inventory_Data.xlsx");
+    });
+  </script>
 </body>
+
 </html>
